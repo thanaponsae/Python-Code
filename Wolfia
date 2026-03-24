@@ -1,0 +1,455 @@
+"""
+═══════════════════════════════════════════════════════════════════════════════
+  WOLFFIA (Wolffia globosa / WT) EXTRACTION — NOVEL INTEGRATED ANALYSIS PIPELINE
+  ─────────────────────────────────────────────────────────────────────────────
+  Method: Multi-Criteria Extraction Intelligence (MCEI) Framework
+  ─────────────────────────────────────────────────────────────────────────────
+  Author  : [Research Group — Food/Energy/Chemistry Engineering]
+  Novelty : Combines Composite Bioactivity Index (CBI), Non-linear Response
+             Surface Modeling, Radar-based Multi-Attribute Dominance Scoring
+             (MADS), and Pareto-front Optimization for extraction conditions.
+  Version : 1.0
+═══════════════════════════════════════════════════════════════════════════════
+"""
+
+import warnings
+warnings.filterwarnings("ignore")
+
+import numpy as np
+import pandas as pd
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import matplotlib.patches as mpatches
+from matplotlib.gridspec import GridSpec
+from matplotlib.patches import FancyArrowPatch
+import matplotlib.patheffects as pe
+import seaborn as sns
+from scipy import stats
+from scipy.spatial import ConvexHull
+from scipy.optimize import minimize
+from sklearn.preprocessing import MinMaxScaler, StandardScaler
+from sklearn.decomposition import PCA
+from sklearn.metrics import r2_score
+from sklearn.linear_model import LinearRegression
+from itertools import combinations
+import colorsys
+
+# ─── COLOUR PALETTE ─────────────────────────────────────────────────────────
+BG        = "#0D0D1A"
+ACCENT1   = "#00E5FF"   # cyan  – TPC
+ACCENT2   = "#FF6B6B"   # coral – antioxidant
+ACCENT3   = "#A8FF78"   # lime  – TFC
+ACCENT4   = "#FFD700"   # gold  – protein
+ACCENT5   = "#FF8C00"   # orange – yield
+PANEL_BG  = "#13132B"
+GRID_COL  = "#1E1E3F"
+TEXT_COL  = "#E0E0FF"
+MUT       = "#4A4A7A"
+
+plt.rcParams.update({
+    "figure.facecolor": BG, "axes.facecolor": PANEL_BG,
+    "axes.edgecolor": MUT, "axes.labelcolor": TEXT_COL,
+    "xtick.color": TEXT_COL, "ytick.color": TEXT_COL,
+    "text.color": TEXT_COL, "grid.color": GRID_COL,
+    "grid.linestyle": "--", "grid.alpha": 0.4,
+    "font.family": "DejaVu Sans", "font.size": 9,
+    "legend.facecolor": PANEL_BG, "legend.edgecolor": MUT,
+})
+
+# ═══════════════════════════════════════════════════════════════════════════
+#  1.  DATA INGESTION & PARSING
+# ═══════════════════════════════════════════════════════════════════════════
+raw = pd.read_excel("/mnt/user-data/uploads/result_wolffia_extract_WT.xlsx", header=None)
+
+conditions = [
+    "4g·250W·15min·20%EtOH",
+    "4g·380W·15min·20%EtOH",
+    "6g·380W·15min·20%EtOH",
+    "8g·380W·15min·20%EtOH",
+    "4g·380W·15min·40%EtOH",
+    "4g·380W·15min·60%EtOH",
+    "4g·500W·15min·20%EtOH",
+    "4g·700W·15min·20%EtOH",
+    "4g·380W·25min·20%EtOH",
+    "4g·380W·35min·20%EtOH",
+    "4g·380W·15min·80%EtOH",
+]
+
+# parse factors from condition labels
+def parse_condition(c):
+    parts = c.split("·")
+    return {
+        "mass_g":    float(parts[0].replace("g","").strip()),
+        "power_W":   float(parts[1].replace("W","").strip()),
+        "time_min":  float(parts[2].replace("min","").strip()),
+        "ethanol_pct": float(parts[3].replace("%EtOH","").strip()),
+    }
+
+rows_raw = raw.iloc[2:13]
+df = pd.DataFrame({
+    "condition":       conditions,
+    "TPC_avg":         rows_raw[7].values.astype(float),   # mg GAE/g DW
+    "protein_g100":    rows_raw[8].values.astype(float),   # g/100 g
+    "yield_pct":       rows_raw[9].values.astype(float),   # %
+    "antioxidant_avg": rows_raw[10].values.astype(float),  # mg Trolox/g DW
+    "TFC_avg":         rows_raw[14].values.astype(float),  # mg GAE/g DW (flavonoid)
+})
+
+factors = pd.DataFrame([parse_condition(c) for c in conditions])
+df = pd.concat([df.reset_index(drop=True), factors], axis=1)
+df["run"] = range(1, 12)
+
+print("✅ Data loaded successfully")
+print(df[["condition","TPC_avg","protein_g100","yield_pct","antioxidant_avg","TFC_avg"]].to_string(index=False))
+
+# ═══════════════════════════════════════════════════════════════════════════
+#  2.  COMPOSITE BIOACTIVITY INDEX  (CBI)  — Novel metric
+#      CBI integrates all response variables into one ranked score
+#      using entropy-weighted normalisation (eliminates subjectivity)
+# ═══════════════════════════════════════════════════════════════════════════
+responses = ["TPC_avg","antioxidant_avg","TFC_avg","protein_g100","yield_pct"]
+labels    = ["TPC","Antioxidant","TFC","Protein","Yield"]
+
+scaler = MinMaxScaler()
+norm   = scaler.fit_transform(df[responses])   # shape (11, 5)
+
+# Shannon entropy weight per criterion
+eps   = 1e-9
+probs = norm / (norm.sum(axis=0) + eps)
+ent   = -(probs * np.log(probs + eps)).sum(axis=0)
+ent_w = (1 - ent / np.log(len(df))) 
+weights = ent_w / ent_w.sum()
+
+print("\n📊 Entropy-derived weights:")
+for l, w in zip(labels, weights):
+    print(f"   {l:15s}: {w:.4f}  ({w*100:.1f}%)")
+
+df["CBI"] = (norm * weights).sum(axis=1)
+df["CBI_rank"] = df["CBI"].rank(ascending=False).astype(int)
+
+# ═══════════════════════════════════════════════════════════════════════════
+#  3.  MULTI-ATTRIBUTE DOMINANCE SCORING  (MADS) — Novel ranking method
+#      For each pair of runs, count how many criteria run A dominates run B.
+#      Final score = total dominance victories (Pareto-inspired)
+# ═══════════════════════════════════════════════════════════════════════════
+norm_df = pd.DataFrame(norm, columns=responses)
+n = len(df)
+dom_score = np.zeros(n)
+
+for i, j in combinations(range(n), 2):
+    a = norm_df.iloc[i].values
+    b = norm_df.iloc[j].values
+    if all(a >= b):
+        dom_score[i] += 1
+    elif all(b >= a):
+        dom_score[j] += 1
+    else:
+        # partial dominance — count criteria wins
+        wins_i = (a > b).sum()
+        wins_j = (b > a).sum()
+        dom_score[i] += wins_i / (wins_i + wins_j + eps)
+        dom_score[j] += wins_j / (wins_i + wins_j + eps)
+
+df["MADS"] = dom_score
+df["MADS_rank"] = df["MADS"].rank(ascending=False).astype(int)
+
+# ═══════════════════════════════════════════════════════════════════════════
+#  4.  NON-LINEAR RESPONSE SURFACE  (power × ethanol % → TPC)
+#      Polynomial degree-2 surface with interaction terms
+# ═══════════════════════════════════════════════════════════════════════════
+from numpy.polynomial import polynomial as P
+
+x1 = df["power_W"].values
+x2 = df["ethanol_pct"].values
+y  = df["TPC_avg"].values
+
+# Design matrix: 1, x1, x2, x1², x2², x1·x2
+X_rsm = np.column_stack([np.ones(n), x1, x2, x1**2, x2**2, x1*x2])
+coef, res, rank, sv = np.linalg.lstsq(X_rsm, y, rcond=None)
+y_pred_rsm = X_rsm @ coef
+r2_rsm = r2_score(y, y_pred_rsm)
+print(f"\n📐 RSM R² (TPC ~ Power × EtOH%): {r2_rsm:.4f}")
+
+# grid for surface plot
+pw_grid   = np.linspace(240, 720, 80)
+eth_grid  = np.linspace(15,  85,  80)
+PW, ETH   = np.meshgrid(pw_grid, eth_grid)
+X_surf    = np.column_stack([np.ones(PW.size), PW.ravel(), ETH.ravel(),
+                              PW.ravel()**2, ETH.ravel()**2, PW.ravel()*ETH.ravel()])
+Z         = (X_surf @ coef).reshape(PW.shape)
+
+# ═══════════════════════════════════════════════════════════════════════════
+#  5.  PCA — EXTRACTION CONDITION FINGERPRINTING
+# ═══════════════════════════════════════════════════════════════════════════
+sc = StandardScaler()
+X_pca = sc.fit_transform(df[responses])
+pca   = PCA(n_components=2)
+comps = pca.fit_transform(X_pca)
+df["PC1"] = comps[:,0]
+df["PC2"] = comps[:,1]
+
+# ═══════════════════════════════════════════════════════════════════════════
+#  6.  PARETO FRONT  (TPC vs Antioxidant — two key bioactives)
+# ═══════════════════════════════════════════════════════════════════════════
+def is_pareto(costs):
+    n_pts = len(costs)
+    is_eff = np.ones(n_pts, dtype=bool)
+    for i in range(n_pts):
+        for j in range(n_pts):
+            if i == j: continue
+            if all(costs[j] >= costs[i]) and any(costs[j] > costs[i]):
+                is_eff[i] = False; break
+    return is_eff
+
+pareto_vals = df[["TPC_avg","antioxidant_avg"]].values
+pareto_mask = is_pareto(pareto_vals)
+df["on_pareto"] = pareto_mask
+
+# ═══════════════════════════════════════════════════════════════════════════
+#  7.  SYNERGY INDEX  — Novel: measures co-enhancement of TPC + TFC
+#      SI = (TPC_norm + TFC_norm) / (1 + |TPC_norm − TFC_norm|)
+#      High SI = both go up together (synergistic extraction solvent)
+# ═══════════════════════════════════════════════════════════════════════════
+tpc_n = norm_df["TPC_avg"].values
+tfc_n = norm_df["TFC_avg"].values
+anti_n= norm_df["antioxidant_avg"].values
+df["Synergy_Index"] = (tpc_n + tfc_n) / (1 + np.abs(tpc_n - tfc_n))
+df["Bioactive_Harmony"]= (tpc_n + tfc_n + anti_n) / 3   # triple harmony
+
+# ═══════════════════════════════════════════════════════════════════════════
+#  8.  FACTOR SENSITIVITY ANALYSIS (FSA)
+#      Spearman ρ between each process factor and each response
+# ═══════════════════════════════════════════════════════════════════════════
+factors_cols  = ["mass_g","power_W","time_min","ethanol_pct"]
+factor_labels = ["Mass (g)","Power (W)","Time (min)","EtOH (%)"]
+spearman_mat  = np.zeros((len(factors_cols), len(responses)))
+
+for i, fc in enumerate(factors_cols):
+    for j, rc in enumerate(responses):
+        rho, _ = stats.spearmanr(df[fc], df[rc])
+        spearman_mat[i, j] = rho
+
+# ═══════════════════════════════════════════════════════════════════════════
+#  9.  FULL FIGURE — 3×3 grid of professional sub-plots
+# ═══════════════════════════════════════════════════════════════════════════
+fig = plt.figure(figsize=(22, 18), facecolor=BG)
+fig.patch.set_facecolor(BG)
+gs  = GridSpec(3, 3, figure=fig, hspace=0.45, wspace=0.38)
+
+COLORS_RUN = plt.cm.plasma(np.linspace(0.15, 0.92, n))
+
+# ── [A] Bar chart: CBI ranked ────────────────────────────────────────────
+ax_a = fig.add_subplot(gs[0, 0])
+order = df.sort_values("CBI", ascending=True)
+bars  = ax_a.barh(order["run"].astype(str), order["CBI"],
+                   color=plt.cm.plasma(order["CBI"] / order["CBI"].max()),
+                   edgecolor="white", linewidth=0.4, height=0.65)
+ax_a.set_xlabel("Composite Bioactivity Index (CBI)", fontsize=8)
+ax_a.set_ylabel("Run #", fontsize=8)
+ax_a.set_title("A │ Composite Bioactivity Index\n(Entropy-Weighted Multi-Criteria Score)", 
+               color=ACCENT1, fontsize=8.5, fontweight="bold")
+ax_a.axvline(order["CBI"].mean(), color=ACCENT2, linewidth=1.2, ls="--", label="Mean CBI")
+ax_a.legend(fontsize=7)
+# annotate best
+best = order.iloc[-1]
+ax_a.annotate(f"★ Run {int(best['run'])}", xy=(best["CBI"], len(order)-1),
+              xytext=(best["CBI"]-0.04, len(order)-1.5),
+              color=ACCENT3, fontsize=8, fontweight="bold",
+              arrowprops=dict(arrowstyle="->", color=ACCENT3, lw=1.2))
+
+# ── [B] Radar chart: top-3 runs ─────────────────────────────────────────
+ax_b = fig.add_subplot(gs[0, 1], polar=True)
+top3 = df.nlargest(3, "CBI")
+angles = np.linspace(0, 2*np.pi, len(responses), endpoint=False).tolist()
+angles += angles[:1]
+colors_top = [ACCENT1, ACCENT3, ACCENT4]
+
+for idx, (_, row) in enumerate(top3.iterrows()):
+    vals = [norm_df.loc[row.name, r] for r in responses] 
+    vals += vals[:1]
+    ax_b.plot(angles, vals, color=colors_top[idx], linewidth=1.8, label=f"Run {int(row['run'])}")
+    ax_b.fill(angles, vals, color=colors_top[idx], alpha=0.12)
+
+ax_b.set_xticks(angles[:-1])
+ax_b.set_xticklabels(labels, fontsize=8, color=TEXT_COL)
+ax_b.set_ylim(0, 1)
+ax_b.set_yticks([0.25, 0.5, 0.75, 1.0])
+ax_b.set_yticklabels(["0.25","0.50","0.75","1.0"], fontsize=6, color=MUT)
+ax_b.set_title("B │ Bioactive Radar\n(Top-3 Runs by CBI)", color=ACCENT1, 
+               fontsize=8.5, fontweight="bold", pad=14)
+ax_b.legend(loc="upper right", bbox_to_anchor=(1.4, 1.15), fontsize=7)
+ax_b.tick_params(colors=TEXT_COL)
+ax_b.set_facecolor(PANEL_BG)
+ax_b.grid(color=GRID_COL, linestyle="--", alpha=0.5)
+
+# ── [C] RSM surface: TPC = f(Power, EtOH%) ──────────────────────────────
+ax_c = fig.add_subplot(gs[0, 2], projection="3d")
+ax_c.set_facecolor(PANEL_BG)
+surf = ax_c.plot_surface(PW, ETH, Z, cmap="plasma", alpha=0.82, linewidth=0)
+ax_c.scatter(x1, x2, y, color=ACCENT2, s=45, zorder=5, label="Observed")
+ax_c.set_xlabel("Power (W)", fontsize=7, color=TEXT_COL, labelpad=6)
+ax_c.set_ylabel("EtOH (%)", fontsize=7, color=TEXT_COL, labelpad=6)
+ax_c.set_zlabel("TPC\n(mg GAE/g DW)", fontsize=7, color=TEXT_COL, labelpad=6)
+ax_c.set_title(f"C │ RSM: TPC Response Surface\n(Polynomial deg-2, R²={r2_rsm:.3f})",
+               color=ACCENT1, fontsize=8.5, fontweight="bold")
+ax_c.tick_params(labelsize=6, colors=TEXT_COL)
+ax_c.xaxis.pane.fill = False; ax_c.yaxis.pane.fill = False; ax_c.zaxis.pane.fill = False
+fig.colorbar(surf, ax=ax_c, shrink=0.45, pad=0.1).ax.yaxis.set_tick_params(labelsize=6, color=TEXT_COL)
+
+# ── [D] Spearman heatmap: factor sensitivity ─────────────────────────────
+ax_d = fig.add_subplot(gs[1, 0])
+im = ax_d.imshow(spearman_mat, cmap="RdBu_r", vmin=-1, vmax=1, aspect="auto")
+ax_d.set_xticks(range(len(responses))); ax_d.set_xticklabels(labels, fontsize=8, rotation=30, ha="right")
+ax_d.set_yticks(range(len(factors_cols))); ax_d.set_yticklabels(factor_labels, fontsize=8)
+for i in range(len(factors_cols)):
+    for j in range(len(responses)):
+        v = spearman_mat[i, j]
+        ax_d.text(j, i, f"{v:.2f}", ha="center", va="center",
+                  fontsize=8, color="white" if abs(v) > 0.4 else TEXT_COL, fontweight="bold")
+fig.colorbar(im, ax=ax_d, shrink=0.7).ax.yaxis.set_tick_params(labelsize=7, color=TEXT_COL)
+ax_d.set_title("D │ Factor Sensitivity Analysis\n(Spearman ρ — Process Factors × Responses)",
+               color=ACCENT1, fontsize=8.5, fontweight="bold")
+
+# ── [E] PCA biplot ───────────────────────────────────────────────────────
+ax_e = fig.add_subplot(gs[1, 1])
+for i, row in df.iterrows():
+    c = ACCENT3 if row["on_pareto"] else COLORS_RUN[i]
+    ms= 110 if row["on_pareto"] else 60
+    m = "D" if row["on_pareto"] else "o"
+    ax_e.scatter(row["PC1"], row["PC2"], c=[c], s=ms, marker=m,
+                 edgecolors="white", linewidths=0.5, zorder=5)
+    ax_e.text(row["PC1"]+0.04, row["PC2"]+0.04, str(int(row["run"])),
+              fontsize=7, color=TEXT_COL)
+
+# loadings arrows
+load = pca.components_.T * 2.5
+for i, (l, lab) in enumerate(zip(load, labels)):
+    ax_e.annotate("", xy=(l[0], l[1]), xytext=(0,0),
+                  arrowprops=dict(arrowstyle="->", color=ACCENT2, lw=1.5))
+    ax_e.text(l[0]*1.15, l[1]*1.15, lab, fontsize=8, color=ACCENT2, fontweight="bold")
+
+ax_e.axhline(0, color=MUT, lw=0.8, ls="--"); ax_e.axvline(0, color=MUT, lw=0.8, ls="--")
+ax_e.set_xlabel(f"PC1 ({pca.explained_variance_ratio_[0]*100:.1f}%)", fontsize=8)
+ax_e.set_ylabel(f"PC2 ({pca.explained_variance_ratio_[1]*100:.1f}%)", fontsize=8)
+ax_e.set_title("E │ PCA Biplot — Extraction Fingerprinting\n(◆ = Pareto-front runs)",
+               color=ACCENT1, fontsize=8.5, fontweight="bold")
+ax_e.grid(True, alpha=0.3)
+
+# ── [F] Pareto front: TPC vs Antioxidant ────────────────────────────────
+ax_f = fig.add_subplot(gs[1, 2])
+ax_f.scatter(df.loc[~df["on_pareto"], "TPC_avg"],
+             df.loc[~df["on_pareto"], "antioxidant_avg"],
+             c=ACCENT2, s=70, label="Dominated", zorder=3,
+             edgecolors="white", linewidths=0.5)
+ax_f.scatter(df.loc[df["on_pareto"], "TPC_avg"],
+             df.loc[df["on_pareto"], "antioxidant_avg"],
+             c=ACCENT3, s=130, marker="D", label="Pareto Front",
+             zorder=5, edgecolors="white", linewidths=0.8)
+for _, row in df.iterrows():
+    ax_f.text(row["TPC_avg"]+0.1, row["antioxidant_avg"]+0.05,
+              str(int(row["run"])), fontsize=8, color=TEXT_COL)
+# draw staircase Pareto front
+pf = df[df["on_pareto"]].sort_values("TPC_avg")
+ax_f.step(pf["TPC_avg"], pf["antioxidant_avg"], where="post",
+          color=ACCENT3, linewidth=1.8, linestyle="--")
+ax_f.set_xlabel("TPC (mg GAE/g DW)", fontsize=8)
+ax_f.set_ylabel("Antioxidant (mg Trolox/g DW)", fontsize=8)
+ax_f.set_title("F │ Pareto Front Analysis\n(TPC vs. Antioxidant Activity)",
+               color=ACCENT1, fontsize=8.5, fontweight="bold")
+ax_f.legend(fontsize=7); ax_f.grid(True, alpha=0.3)
+
+# ── [G] Synergy Index & Bioactive Harmony ───────────────────────────────
+ax_g = fig.add_subplot(gs[2, 0])
+x_pos = np.arange(n)
+w = 0.35
+bars1 = ax_g.bar(x_pos - w/2, df["Synergy_Index"],  width=w, color=ACCENT1, alpha=0.85,
+                  label="Synergy Index (TPC+TFC)", edgecolor="white", linewidth=0.3)
+bars2 = ax_g.bar(x_pos + w/2, df["Bioactive_Harmony"], width=w, color=ACCENT3, alpha=0.85,
+                  label="Bioactive Harmony (TPC+TFC+Anti)", edgecolor="white", linewidth=0.3)
+ax_g.set_xticks(x_pos); ax_g.set_xticklabels([str(r) for r in df["run"]], fontsize=8)
+ax_g.set_xlabel("Run #", fontsize=8); ax_g.set_ylabel("Index (0–1 normalised)", fontsize=8)
+ax_g.set_title("G │ Synergy Index & Bioactive Harmony\n(Novel Co-Enhancement Metrics)",
+               color=ACCENT1, fontsize=8.5, fontweight="bold")
+ax_g.legend(fontsize=7); ax_g.grid(True, alpha=0.3, axis="y")
+
+# ── [H] MADS vs CBI scatter ──────────────────────────────────────────────
+ax_h = fig.add_subplot(gs[2, 1])
+sc_h = ax_h.scatter(df["CBI"], df["MADS"], c=df["ethanol_pct"],
+                     cmap="plasma", s=120, zorder=5,
+                     edgecolors="white", linewidths=0.7)
+for _, row in df.iterrows():
+    ax_h.text(row["CBI"]+0.003, row["MADS"]+0.05, str(int(row["run"])),
+              fontsize=8, color=TEXT_COL)
+cb_h = fig.colorbar(sc_h, ax=ax_h, shrink=0.75)
+cb_h.set_label("EtOH (%)", color=TEXT_COL, fontsize=7)
+cb_h.ax.yaxis.set_tick_params(labelsize=6, color=TEXT_COL)
+ax_h.set_xlabel("CBI (Entropy-Weighted)", fontsize=8)
+ax_h.set_ylabel("MADS (Dominance Score)", fontsize=8)
+ax_h.set_title("H │ CBI vs. MADS Concordance Plot\n(Dual Ranking Validation)",
+               color=ACCENT1, fontsize=8.5, fontweight="bold")
+ax_h.grid(True, alpha=0.3)
+
+# ── [I] EtOH % effect on all responses ──────────────────────────────────
+ax_i = fig.add_subplot(gs[2, 2])
+eth_df = df.sort_values("ethanol_pct")
+colors_resp = [ACCENT1, ACCENT2, ACCENT3, ACCENT4, ACCENT5]
+# normalise for overlay
+for idx, (rc, lbl, col) in enumerate(zip(responses, labels, colors_resp)):
+    y_n = (eth_df[rc] - eth_df[rc].min()) / (eth_df[rc].max() - eth_df[rc].min() + 1e-9)
+    ax_i.plot(eth_df["ethanol_pct"], y_n, "o-", color=col, lw=2, ms=6,
+              label=lbl, alpha=0.9)
+ax_i.set_xlabel("Ethanol Concentration (%)", fontsize=8)
+ax_i.set_ylabel("Normalised Response (0–1)", fontsize=8)
+ax_i.set_title("I │ EtOH Gradient — Multi-Response Profile\n(Solvent Optimisation Window)",
+               color=ACCENT1, fontsize=8.5, fontweight="bold")
+ax_i.legend(fontsize=7, ncol=2); ax_i.grid(True, alpha=0.3)
+
+# ── Main title ──────────────────────────────────────────────────────────
+fig.suptitle(
+    "WOLFFIA (WT) MICROWAVE-ASSISTED EXTRACTION — MULTI-CRITERIA EXTRACTION INTELLIGENCE (MCEI) FRAMEWORK",
+    color=ACCENT1, fontsize=13, fontweight="bold", y=0.99,
+    path_effects=[pe.withStroke(linewidth=3, foreground="black")]
+)
+
+plt.savefig("/mnt/user-data/outputs/wolffia_MCEI_analysis.png",
+            dpi=180, bbox_inches="tight", facecolor=BG)
+print("\n✅ Main figure saved.")
+
+# ═══════════════════════════════════════════════════════════════════════════
+#  10.  RESULTS SUMMARY TABLE
+# ═══════════════════════════════════════════════════════════════════════════
+summary = df[["run","condition","TPC_avg","antioxidant_avg","TFC_avg",
+              "protein_g100","yield_pct","CBI","CBI_rank","MADS","MADS_rank",
+              "Synergy_Index","Bioactive_Harmony","on_pareto"]].copy()
+summary.columns = ["Run","Condition","TPC","Antioxidant","TFC","Protein","Yield(%)",
+                    "CBI","CBI_Rank","MADS","MADS_Rank","Synergy","Harmony","Pareto"]
+summary = summary.sort_values("CBI_Rank")
+print("\n══════════════════════════════════════════════")
+print("  FINAL MCEI RANKING TABLE")
+print("══════════════════════════════════════════════")
+pd.set_option("display.width",200)
+pd.set_option("display.float_format","{:.3f}".format)
+print(summary.to_string(index=False))
+
+# ═══════════════════════════════════════════════════════════════════════════
+#  11.  OPTIMAL CONDITION IDENTIFICATION
+# ═══════════════════════════════════════════════════════════════════════════
+best_run = summary.iloc[0]
+print(f"""
+╔══════════════════════════════════════════════════════════════╗
+║          OPTIMAL EXTRACTION CONDITION IDENTIFIED             ║
+╠══════════════════════════════════════════════════════════════╣
+║  Run     : {int(best_run['Run'])}                                               ║
+║  Condition: {best_run['Condition']:<49} ║
+║  CBI Score: {best_run['CBI']:.4f}  (Rank #{int(best_run['CBI_Rank'])})                       ║
+║  MADS     : {best_run['MADS']:.4f}  (Rank #{int(best_run['MADS_Rank'])})                       ║
+║  TPC      : {best_run['TPC']:.3f} mg GAE/g DW                          ║
+║  Antioxid.: {best_run['Antioxidant']:.3f} mg Trolox/g DW                      ║
+║  TFC      : {best_run['TFC']:.3f} mg GAE/g DW                          ║
+║  Protein  : {best_run['Protein']:.3f} g/100 g                               ║
+║  Yield    : {best_run['Yield(%)']:.2f}%                                        ║
+║  Pareto   : {'✅ On Pareto Front' if best_run['Pareto'] else '❌ Dominated'}                           ║
+╚══════════════════════════════════════════════════════════════╝
+""")
+print("Analysis complete. All outputs written to /mnt/user-data/outputs/")
